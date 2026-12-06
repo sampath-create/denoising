@@ -23,7 +23,8 @@ from typing import Optional
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import uniform_filter, median_filter
+from scipy.ndimage import uniform_filter, median_filter, sobel
+from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 from skimage.restoration import estimate_sigma
 
 SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -155,6 +156,126 @@ def denoise_impulse_switching_median(
     }
 
 
+def _safe_estimate_sigma(image: np.ndarray) -> float:
+    """Estimate noise std in [0, 1], returning 0.0 if estimation is non-finite."""
+    sigma = float(estimate_sigma(image, channel_axis=None, average_sigmas=True))
+    return sigma if math.isfinite(sigma) and sigma >= 0.0 else 0.0
+
+
+def _estimate_snr_cnr(image: np.ndarray, noise_sigma: float) -> tuple[float, float]:
+    """
+    Estimate no-reference SNR (dB) and CNR for a [0, 1] grayscale MRI image.
+    Splits foreground and background using an intensity threshold.
+    """
+    threshold = max(0.05, float(np.percentile(image, 30)))
+    fg_mask = image > threshold
+    bg_mask = ~fg_mask
+    fg_vals = image[fg_mask] if np.any(fg_mask) else image.ravel()
+    bg_vals = image[bg_mask] if np.any(bg_mask) else image.ravel()
+
+    fg_mean = float(np.mean(fg_vals))
+    bg_mean = float(np.mean(bg_vals))
+    sigma = max(noise_sigma, 1e-6)
+
+    snr_db = 20.0 * math.log10(max(fg_mean, 1e-6) / sigma)
+    cnr = abs(fg_mean - bg_mean) / sigma
+    return snr_db, cnr
+
+
+def _edge_preservation_index(noisy: np.ndarray, denoised: np.ndarray) -> float:
+    """
+    Edge Preservation Index (EPI) in [-1, 1] via correlation of Sobel gradient
+    magnitudes between the input and denoised images. Closer to 1 means
+    stronger edge preservation.
+    """
+    g1 = np.hypot(sobel(noisy, axis=0, mode="reflect"), sobel(noisy, axis=1, mode="reflect")).ravel()
+    g2 = np.hypot(sobel(denoised, axis=0, mode="reflect"), sobel(denoised, axis=1, mode="reflect")).ravel()
+
+    g1_centered = g1 - np.mean(g1)
+    g2_centered = g2 - np.mean(g2)
+    denom = float(np.sqrt(np.sum(g1_centered ** 2) * np.sum(g2_centered ** 2)))
+    if denom < 1e-12:
+        return 1.0 if np.allclose(g1, g2) else 0.0
+    return float(np.sum(g1_centered * g2_centered) / denom)
+
+
+def compute_metrics(
+    noisy: np.ndarray,
+    denoised: np.ndarray,
+    reference: Optional[np.ndarray] = None,
+) -> dict:
+    """
+    Compute numerical quality metrics for a denoised MRI image.
+    Always computes no-reference metrics (estimated sigma, noise reduction %,
+    SNR, CNR, EPI, residual RMSE). If a clean reference image is provided,
+    also computes full-reference PSNR, SSIM, and RMSE.
+    """
+    input_sigma = _safe_estimate_sigma(noisy)
+    denoised_sigma = _safe_estimate_sigma(denoised)
+    noise_reduction_pct = (
+        ((input_sigma - denoised_sigma) / input_sigma) * 100.0
+        if input_sigma > 1e-8
+        else 0.0
+    )
+
+    input_snr_db, input_cnr = _estimate_snr_cnr(noisy, input_sigma)
+    denoised_snr_db, denoised_cnr = _estimate_snr_cnr(denoised, denoised_sigma)
+    epi = _edge_preservation_index(noisy, denoised)
+    residual_rmse = float(np.sqrt(np.mean((noisy - denoised) ** 2)))
+
+    metrics = {
+        "input_sigma": round(input_sigma, 6),
+        "denoised_sigma": round(denoised_sigma, 6),
+        "noise_reduction_pct": round(noise_reduction_pct, 2),
+        "input_snr_db": round(input_snr_db, 2),
+        "denoised_snr_db": round(denoised_snr_db, 2),
+        "snr_gain_db": round(denoised_snr_db - input_snr_db, 2),
+        "input_cnr": round(input_cnr, 2),
+        "denoised_cnr": round(denoised_cnr, 2),
+        "edge_preservation_index": round(epi, 4),
+        "residual_rmse": round(residual_rmse, 6),
+    }
+
+    if reference is not None:
+        if reference.shape != denoised.shape:
+            raise ValueError(
+                f"Reference image shape {reference.shape} does not match {denoised.shape}"
+            )
+        psnr_noisy = float(peak_signal_noise_ratio(reference, noisy, data_range=1.0))
+        psnr_denoised = float(peak_signal_noise_ratio(reference, denoised, data_range=1.0))
+        ssim_noisy = float(structural_similarity(reference, noisy, data_range=1.0))
+        ssim_denoised = float(structural_similarity(reference, denoised, data_range=1.0))
+        rmse_denoised = float(np.sqrt(np.mean((reference - denoised) ** 2)))
+
+        metrics.update({
+            "psnr_noisy_db": round(psnr_noisy, 2),
+            "psnr_denoised_db": round(psnr_denoised, 2),
+            "psnr_gain_db": round(psnr_denoised - psnr_noisy, 2),
+            "ssim_noisy": round(ssim_noisy, 4),
+            "ssim_denoised": round(ssim_denoised, 4),
+            "ssim_gain": round(ssim_denoised - ssim_noisy, 4),
+            "rmse_denoised": round(rmse_denoised, 6),
+        })
+
+    return metrics
+
+
+def _find_reference_image(reference_root: Optional[Path], relative: Path) -> Optional[np.ndarray]:
+    """Locate and load a matching clean reference image if --reference was supplied."""
+    if reference_root is None:
+        return None
+    exact = reference_root / relative
+    if exact.is_file():
+        return load_grayscale(exact)
+    parent = exact.parent
+    if parent.is_dir():
+        for ext in SUPPORTED_EXTENSIONS:
+            candidate = parent / f"{relative.stem}{ext}"
+            if candidate.is_file():
+                return load_grayscale(candidate)
+    return None
+
+
 def run_one(
     src: Path,
     input_root: Path,
@@ -165,6 +286,7 @@ def run_one(
     lee_window: int,
     impulse_threshold: float,
     impulse_window: int,
+    reference_root: Optional[Path] = None,
 ) -> dict:
     noise_type = infer_noise_type(src) if noise_type_arg == "auto" else noise_type_arg
     if noise_type is None:
@@ -206,12 +328,16 @@ def run_one(
     comparison = np.concatenate([image, denoised], axis=1)
     save_grayscale(comparison, compare_path)
 
+    reference = _find_reference_image(reference_root, relative)
+    metrics = compute_metrics(image, denoised, reference=reference)
+
     row = {
         "source": str(relative),
         "noise_type": noise_type,
         "method": method,
         "output": str(out_path),
         **details,
+        **metrics,
         "status": "ok",
     }
     return row
@@ -244,10 +370,17 @@ def main() -> None:
                         help="Odd local-median window size.")
     parser.add_argument("--max-images", type=int, default=0,
                         help="Maximum number of images; 0 processes all.")
+    parser.add_argument(
+        "--reference", default=None,
+        help="Optional clean ground-truth folder to also compute PSNR, SSIM, and RMSE.",
+    )
     args = parser.parse_args()
 
     input_root = Path(args.input).expanduser().resolve()
     output_root = Path(args.output).expanduser().resolve()
+    reference_root = Path(args.reference).expanduser().resolve() if args.reference else None
+    if reference_root is not None and (not reference_root.exists() or not reference_root.is_dir()):
+        raise SystemExit(f"Reference directory does not exist: {reference_root}")
     if not input_root.exists() or not input_root.is_dir():
         raise SystemExit(f"Input directory does not exist: {input_root}")
     if input_root == output_root or input_root in output_root.parents:
@@ -272,10 +405,17 @@ def main() -> None:
             row = run_one(
                 src, input_root, output_root, args.noise_type, args.sigma,
                 args.sigma_scale, args.lee_window, args.impulse_threshold,
-                args.impulse_window,
+                args.impulse_window, reference_root=reference_root,
             )
             rows.append(row)
-            print(f"[{index}/{len(files)}] OK: {src.name} -> {row['method']}")
+            summary = (
+                f"SNR: {row['input_snr_db']:.2f}->{row['denoised_snr_db']:.2f} dB "
+                f"({row['snr_gain_db']:+.2f} dB) | Noise Red.: {row['noise_reduction_pct']:.1f}% | "
+                f"EPI: {row['edge_preservation_index']:.4f}"
+            )
+            if "psnr_denoised_db" in row:
+                summary += f" | PSNR: {row['psnr_denoised_db']:.2f} dB | SSIM: {row['ssim_denoised']:.4f}"
+            print(f"[{index}/{len(files)}] OK: {src.name} -> {row['method']} | {summary}")
         except Exception as exc:
             logging.exception("Failed on %s", src)
             rows.append({
@@ -291,8 +431,27 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(rows)
 
-    good = sum(row.get("status") == "ok" for row in rows)
-    print(f"\nFinished: {good}/{len(files)} images processed.")
+    ok_rows = [row for row in rows if row.get("status") == "ok"]
+    print(f"\nFinished: {len(ok_rows)}/{len(files)} images processed.")
+    if ok_rows:
+        metric_keys = [
+            ("denoised_snr_db", "Mean Denoised SNR (dB)", ".2f"),
+            ("snr_gain_db", "Mean SNR Gain (dB)", "+.2f"),
+            ("denoised_cnr", "Mean Denoised CNR", ".2f"),
+            ("noise_reduction_pct", "Mean Noise Reduction (%)", ".2f"),
+            ("edge_preservation_index", "Mean EPI", ".4f"),
+            ("psnr_denoised_db", "Mean PSNR (dB)", ".2f"),
+            ("psnr_gain_db", "Mean PSNR Gain (dB)", "+.2f"),
+            ("ssim_denoised", "Mean SSIM", ".4f"),
+            ("ssim_gain", "Mean SSIM Gain", "+.4f"),
+            ("rmse_denoised", "Mean RMSE", ".6f"),
+        ]
+        print("\n=== Overall Numerical Metrics ===")
+        for key, label, fmt in metric_keys:
+            vals = [row[key] for row in ok_rows if key in row]
+            if vals:
+                mean_val = sum(vals) / len(vals)
+                print(f"  {label:<28}: {format(mean_val, fmt)}")
     print(f"Report: {report_path}")
     print(f"Results: {output_root}")
 
